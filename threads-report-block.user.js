@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Threads 檢舉＋封鎖小幫手
 // @namespace    threads-report-block
-// @version      0.9.0
+// @version      0.9.1
 // @description  在 Threads 個人主頁一鍵走完「檢舉＋封鎖」選單；內建名單佇列，J 跳下一個。每次只處理目前這一個帳號。
 // @downloadURL  https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
 // @updateURL    https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
@@ -331,8 +331,8 @@
       const jm = about.match(/(\d{4})\s*年\s*(\d{1,2})\s*月/);
       const joined = jm ? new Date(+jm[1], +jm[2] - 1, 1).getTime() : null;
       // 所在地＝「所在地」標籤同一行冒號後面，或它的下一行
-      const li = aboutLines.findIndex((l) => /所在地/.test(l));
-      const location = li >= 0 ? (aboutLines[li].replace(/.*所在地[:：]?\s*/, '') || aboutLines[li + 1] || '') : '';
+      const li = aboutLines.findIndex((l) => /所在地點?/.test(l));
+      const location = li >= 0 ? (aboutLines[li].replace(/.*所在地點?[:：]?\s*/, '') || aboutLines[li + 1] || '') : '';
       // 切到「回覆」分頁數他的回覆（單頁應用內切換，不重新載入），數完切回來
       let replies = null;
       let targets = 0;
