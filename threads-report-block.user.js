@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Threads 檢舉＋封鎖小幫手
 // @namespace    threads-report-block
-// @version      0.8.0
+// @version      0.8.1
 // @description  在 Threads 個人主頁一鍵走完「檢舉＋封鎖」選單；內建名單佇列，J 跳下一個。每次只處理目前這一個帳號。
 // @downloadURL  https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
 // @updateURL    https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
@@ -114,8 +114,9 @@
     const target = currentHandle();
     const row = followersRow();
     if (!row) throw new Error('找不到「N 位粉絲」，請先捲回主頁最上面');
+    const old = new Set(document.querySelectorAll('[role="dialog"]'));
     row.click();
-    const dlg = await waitFor(() => [...document.querySelectorAll('[role="dialog"]')].filter(visible).pop(), 5000);
+    const dlg = await waitFor(() => [...document.querySelectorAll('[role="dialog"]')].filter((d) => visible(d) && !old.has(d)).pop(), 5000);
     if (!dlg) throw new Error('點了「位粉絲」但沒跳出粉絲視窗');
     await sleep(1500);
     return { dlg, target };
@@ -129,12 +130,12 @@
       const before = handles.size;
       for (const a of dlg.querySelectorAll('a[href]')) {
         const h = (a.getAttribute('href').match(/^(?:https:\/\/www\.threads\.(?:com|net))?\/@([A-Za-z0-9._]+)\/?$/) || [])[1];
-        if (h && h !== target && visible(a)) handles.add(h);
+        if (h && h !== target) handles.add(h);
       }
       idle = handles.size === before ? idle + 1 : 0;
       msg(`抓${label}中…已 ${handles.size} 個（關掉視窗＝停）`);
       // 捲最底下那層可捲動的容器
-      const box = [...dlg.querySelectorAll('div')].filter((d) => visible(d) && d.scrollHeight > d.clientHeight + 20 && /auto|scroll/.test(getComputedStyle(d).overflowY)).pop();
+      const box = [...dlg.querySelectorAll('div')].filter((d) => d.scrollHeight > d.clientHeight + 20 && /auto|scroll/.test(getComputedStyle(d).overflowY)).pop();
       if (box) box.scrollTop = box.scrollHeight;
       await sleep(1500);
     }
