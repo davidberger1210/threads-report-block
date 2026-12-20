@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Threads 檢舉＋封鎖小幫手
 // @namespace    threads-report-block
-// @version      0.6.0
+// @version      0.6.1
 // @description  在 Threads 個人主頁一鍵走完「檢舉＋封鎖」選單；內建名單佇列，J 跳下一個。每次只處理目前這一個帳號。
 // @downloadURL  https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
 // @updateURL    https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
@@ -232,7 +232,7 @@
         state.scan = sc; save(state);
         location.href = sc.posts[sc.i];
       } else {
-        state.seeds[sc.seed] = { ...(state.seeds[sc.seed] || { net: [] }), co: sc.co };
+        state.seeds[sc.seed] = { ...(state.seeds[sc.seed] || { net: [] }), co: sc.co, posts: sc.posts.length };
         state.scan = null; save(state);
         location.href = `/@${sc.seed}`;
       }
@@ -366,6 +366,7 @@
         <div id="trb-msg" style="margin-top:6px;color:#9cf;min-height:1em"></div>
         ${seedCount ? `<details style="margin-top:6px"><summary>候選同夥 ${cands.length} 個（已確認 ${seedCount} 個）</summary>
           <div style="max-height:180px;overflow:auto">${cands.map((c) => `<label style="display:block"><input type="checkbox" data-h="${c.handle}"> <a href="/@${c.handle}" target="_blank" style="color:#9cf">@${c.handle}</a> <span style="opacity:.7">${c.why}</span></label>`).join('') || '<span style="opacity:.7">還沒有達到門檻的帳號。名單交叉比對要至少確認 2 個帳號才有結果。</span>'}</div>
+          <div style="opacity:.7;margin-top:4px">${Object.entries(state.seeds).map(([s, v]) => `@${s}：名單 ${v.net.length} 人、掃了 ${v.posts === undefined ? '?' : v.posts} 篇貼文、一起留言過的帳號 ${Object.keys(v.co).length} 個`).join('<br>')}</div>
           <button id="trb-cadd">勾選的加入佇列</button> <button id="trb-cclear">清空已確認名單</button>
           <div style="opacity:.7">候選只是推測，點帳號開新分頁看過再勾。</div>
         </details>` : ''}
