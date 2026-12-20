@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Threads 檢舉＋封鎖小幫手
 // @namespace    threads-report-block
-// @version      0.10.1
+// @version      0.11.0
 // @description  在 Threads 個人主頁一鍵走完「檢舉＋封鎖」選單；內建名單佇列，J 跳下一個。每次只處理目前這一個帳號。
 // @downloadURL  https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
 // @updateURL    https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
@@ -386,6 +386,7 @@
       // 切到「回覆」分頁數他的回覆（單頁應用內切換，不重新載入），數完切回來
       let replies = null;
       let targets = 0;
+      let mine = []; // 他自己的回覆原文，最多 8 則
       const hrefOf = (suffix) => [...document.querySelectorAll('a[href]')].find((a) => !panel.contains(a) && a.getAttribute('href').replace(/^https:\/\/www\.threads\.(com|net)/, '').replace(/\/$/, '') === `/@${handle}${suffix}`);
       const tab = hrefOf('/replies');
       if (tab) {
@@ -396,6 +397,7 @@
         const links = postLinks();
         replies = new Set(links.filter((l) => l.handle === handle).map((l) => l.path)).size;
         targets = new Set(links.filter((l) => l.handle !== handle).map((l) => l.handle)).size;
+        mine = postBlocks().filter((b) => b.handle === handle).map((b) => b.text.replace(new RegExp(`^${handle.replace(/\./g, '\\.')}\\s*`), '').slice(0, 140)).slice(0, 8);
         const back = hrefOf('');
         if (back) back.click(); else history.back();
         await sleep(1500);
@@ -407,6 +409,7 @@
         ${r.strong.map((t) => `<div style="color:#f96">◆ ${esc(t)}</div>`).join('')}
         ${r.weak.map((t) => `<div style="color:#fc6">○ ${esc(t)}</div>`).join('')}
         <div style="opacity:.7">回覆分頁：${replies === null ? '讀不到' : `${replies} 則`}｜關於：${esc(about) || '讀不到'}</div>
+        ${mine.length ? `<details><summary>他的回覆原文 ${mine.length} 則</summary><div style="max-height:160px;overflow:auto">${mine.map((t) => `<div style="border-top:1px solid #444;padding:2px 0">${esc(t)}</div>`).join('')}</div></details>` : ''}
         <div style="opacity:.7">○ 真人也常中　◆ 假帳號常見特徵　● 協同證據。立場不列入。</div></div>` };
       render();
     } finally {
