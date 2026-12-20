@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Threads 檢舉＋封鎖小幫手
 // @namespace    threads-report-block
-// @version      0.9.2
+// @version      0.10.0
 // @description  在 Threads 個人主頁一鍵走完「檢舉＋封鎖」選單；內建名單佇列，J 跳下一個。每次只處理目前這一個帳號。
 // @downloadURL  https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
 // @updateURL    https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
@@ -33,6 +33,8 @@
   if (!state.reasonV2) { state.reason = REASONS[0]; state.reasonV2 = true; save(state); }
   // 0.6.0 找同夥：seeds＝你確認過是網軍的帳號 { 帳號: { net: [粉絲＋追蹤名單], co: { 帳號: 一起留言的貼文數 } } }；scan＝進行中的掃描
   state.seeds = state.seeds || {};
+  // 0.10.0 立場相近：words＝你自己填的關鍵詞；掃描時每個留言者存最多 3 則留言文字（seeds[帳號].tx）
+  state.words = state.words || [];
 
   // 一行一個帳號：「https://www.threads.com/@xxx 理由」或「@xxx 理由」
   function parseList(text) {
@@ -174,6 +176,20 @@
     .filter(Boolean)
     .map((m) => ({ handle: m[1], path: `/@${m[1]}/post/${m[2]}` }));
 
+  // 每則貼文／留言的文字：從它的永久連結往上找，找到「裡面只有這一則永久連結」的最大區塊
+  function postBlocks() {
+    const key = (a) => { const m = a.getAttribute('href').match(/^(?:https:\/\/www\.threads\.(?:com|net))?\/@([A-Za-z0-9._]+)\/post\/([A-Za-z0-9_-]+)/); return m ? `${m[1]}/${m[2]}` : null; };
+    const out = new Map();
+    for (const a of document.querySelectorAll('a[href]')) {
+      const k = !panel.contains(a) && key(a);
+      if (!k || out.has(k)) continue;
+      let el = a;
+      while (el.parentElement && new Set([...el.parentElement.querySelectorAll('a[href]')].map(key).filter(Boolean)).size <= 1) el = el.parentElement;
+      out.set(k, { handle: k.split('/')[0], text: el.innerText.replace(/\s+/g, ' ').trim() });
+    }
+    return [...out.values()];
+  }
+
   async function scrollPage(times) {
     for (let i = 0; i < times; i++) {
       window.scrollTo(0, document.documentElement.scrollHeight);
@@ -191,7 +207,7 @@
       // 寫成一行的話名單會寫進舊的那份 state 而不見
       const net = await grabNet();
       state.seeds[seed] = { net, co: {} };
-      state.scan = { seed, posts: null, i: 0, co: {}, at: Date.now() };
+      state.scan = { seed, posts: null, i: 0, co: {}, tx: {}, at: Date.now() };
       save(state);
       location.href = `/@${seed}/replies`;
     } catch (e) {
@@ -227,6 +243,11 @@
           for (const h of new Set(postLinks().map((l) => l.handle))) {
             if (h !== sc.seed && h !== author) sc.co[h] = (sc.co[h] || 0) + 1;
           }
+          for (const b of postBlocks()) {
+            if (b.handle === sc.seed || b.handle === author) continue;
+            const kept = (sc.tx[b.handle] = sc.tx[b.handle] || []);
+            if (kept.length < 3) kept.push(b.text.slice(0, 150));
+          }
         }
         sc.i++;
       }
@@ -236,7 +257,7 @@
         state.scan = sc; save(state);
         location.href = sc.posts[sc.i];
       } else {
-        state.seeds[sc.seed] = { ...(state.seeds[sc.seed] || { net: [] }), co: sc.co, posts: sc.posts.length };
+        state.seeds[sc.seed] = { ...(state.seeds[sc.seed] || { net: [] }), co: sc.co, posts: sc.posts.length, tx: sc.tx };
         state.scan = null; save(state);
         location.href = `/@${sc.seed}`;
       }
@@ -246,6 +267,21 @@
   }
 
   // 候選＝達到任一門檻、且還沒在佇列／已處理／已確認名單裡的帳號；兩種訊號都中的排最前
+  // 立場相近＝掃描存下的留言裡含你填的關鍵詞。這不是網軍證據，加入佇列後只會封鎖、不檢舉
+  function stance() {
+    const out = {};
+    if (!state.words.length) return [];
+    for (const s of Object.values(state.seeds)) {
+      for (const [h, texts] of Object.entries(s.tx || {})) {
+        for (const t of texts) {
+          const w = state.words.find((x) => t.includes(x));
+          if (w && !out[h]) out[h] = { handle: h, word: w, sample: t.slice(0, 60) };
+        }
+      }
+    }
+    return Object.values(out).filter((c) => !state.seeds[c.handle] && !state.done[c.handle] && !state.queue.some((q) => q.handle === c.handle));
+  }
+
   // 每個帳號跟已確認帳號的關聯：net＝出現在幾個已確認帳號的名單、co＝一起留言幾篇
   function tally() {
     const c = {};
@@ -448,13 +484,15 @@
     const seedCount = Object.keys(state.seeds).length;
     const checked = !!(h && lastCheck && lastCheck.handle === h);
     const cands = seedCount ? candidates() : [];
+    const sames = seedCount ? stance() : [];
+    const txCount = Object.values(state.seeds).reduce((n, v) => n + Object.keys(v.tx || {}).length, 0);
     panel.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center"><b>檢舉＋封鎖</b>
         <span style="cursor:pointer;opacity:.6" id="trb-min">－</span></div>
       <div id="trb-body">
         <div style="opacity:.8">佇列 ${total} 個 · 已處理 ${doneCount}</div>
         ${h ? `<div style="margin:6px 0">目前：<b>@${h}</b>${state.done[h] ? `（${state.done[h]}）` : ''}<br>
-          理由：${item ? (item.note || '<span style="color:#f90">未查證</span>') : '<span style="opacity:.6">不在佇列</span>'}</div>` : `<div style="margin:6px 0;opacity:.7">打開某個帳號的主頁才能操作</div>
+          ${item && item.blockOnly ? '<b style="color:#9cf">只封鎖</b>　' : ''}理由：${item ? (item.note || '<span style="color:#f90">未查證</span>') : '<span style="opacity:.6">不在佇列</span>'}</div>` : `<div style="margin:6px 0;opacity:.7">打開某個帳號的主頁才能操作</div>
           ${/\/post\//.test(location.pathname) ? '<button id="trb-grab" style="width:100%;margin-bottom:6px">抓這篇貼文裡列的帳號</button>' : ''}`}
         <select id="trb-reason" style="width:100%;margin-bottom:6px">${REASONS.map((r) => `<option ${r === state.reason ? 'selected' : ''}>${r}</option>`).join('')}</select>
         ${h ? `<button id="trb-check" style="width:100%;margin-bottom:6px">${checked ? '重新檢查' : '檢查這個帳號'}</button>` : ''}
@@ -473,11 +511,19 @@
         <label style="display:block" title="勾了就一個接一個自動檢舉＋封鎖，中間自己等 ${COOLDOWN_MS / 1000} 秒冷卻；按 Esc 或取消勾選就停"><input type="checkbox" id="trb-auto" ${state.auto ? 'checked' : ''}> 自動連續檢舉＋封鎖（自己等冷卻，Esc 停）</label>
         <label style="display:block" title="勾了之後，自動模式不送檢舉，只封鎖"><input type="checkbox" id="trb-autob" ${state.autoBlockOnly ? 'checked' : ''}> 自動模式只封鎖（不檢舉）</label>
         <div id="trb-msg" style="margin-top:6px;color:#9cf;min-height:1em"></div>
-        ${seedCount ? `<details style="margin-top:6px"><summary>候選同夥 ${cands.length} 個（已確認 ${seedCount} 個）</summary>
+        ${seedCount ? `<details style="margin-top:6px"><summary>疑似網軍同夥 ${cands.length} 個（已確認 ${seedCount} 個）</summary>
+          <div style="opacity:.7">依行為抓的：跟已確認帳號反覆一起留言，或同在多份粉絲／追蹤名單。可檢舉＋封鎖。</div>
           <div style="max-height:180px;overflow:auto">${cands.map((c) => `<label style="display:block"><input type="checkbox" data-h="${c.handle}"> <a href="/@${c.handle}" target="_blank" style="color:#9cf">@${c.handle}</a> <span style="opacity:.7">${c.why}</span></label>`).join('') || '<span style="opacity:.7">還沒有達到門檻的帳號。名單交叉比對要至少確認 2 個帳號才有結果。</span>'}</div>
           <div style="opacity:.7;margin-top:4px">${Object.entries(state.seeds).map(([s, v]) => `@${s}：名單 ${v.net.length} 人、掃了 ${v.posts === undefined ? '?' : v.posts} 篇貼文、一起留言過的帳號 ${Object.keys(v.co).length} 個`).join('<br>')}</div>
           <button id="trb-cadd">勾選的加入佇列</button> <button id="trb-cclear">清空已確認名單</button>
           <div style="opacity:.7">候選只是推測，點帳號開新分頁看過再勾。</div>
+        </details>
+        <details style="margin-top:6px"><summary>立場相近 ${sames.length} 個（只封鎖，不檢舉）</summary>
+          <div style="opacity:.7">依留言用詞抓的，不是網軍名單，多半是真人。加入佇列後只會封鎖。</div>
+          <textarea id="trb-words" rows="3" style="width:100%" placeholder="關鍵詞，一行一個">${esc(state.words.join('\n'))}</textarea>
+          <button id="trb-wsave">存關鍵詞</button> <span style="opacity:.7">已存 ${txCount} 個帳號的留言</span>
+          <div style="max-height:180px;overflow:auto">${sames.map((c) => `<label style="display:block"><input type="checkbox" data-s="${c.handle}"> <a href="/@${c.handle}" target="_blank" style="color:#9cf">@${c.handle}</a> <span style="opacity:.7">含「${esc(c.word)}」：${esc(c.sample)}</span></label>`).join('') || `<span style="opacity:.7">${state.words.length ? '沒有留言含這些關鍵詞。' : '先填關鍵詞。'}${txCount ? '' : '留言文字要 0.10.0 之後掃描的才有，請重新掃描同夥。'}</span>`}</div>
+          <button id="trb-sadd">勾選的加入佇列（只封鎖）</button>
         </details>` : ''}
         <details style="margin-top:6px"><summary>貼名單</summary>
           <textarea id="trb-list" rows="5" style="width:100%" placeholder="一行一個：&#10;https://www.threads.com/@xxx 理由"></textarea>
@@ -523,6 +569,17 @@
       const added = cands.filter((c) => picked.has(c.handle)).map((c) => ({ handle: c.handle, note: `疑似同夥：${c.why}` }));
       state.queue.push(...added); save(state); render(); msg(`候選加入佇列 ${added.length} 個`);
     };
+    const wsave = panel.querySelector('#trb-wsave');
+    if (wsave) wsave.onclick = () => {
+      state.words = [...new Set(panel.querySelector('#trb-words').value.split('\n').map((w) => w.trim()).filter(Boolean))];
+      save(state); render(); msg(`存了 ${state.words.length} 個關鍵詞`);
+    };
+    const sadd = panel.querySelector('#trb-sadd');
+    if (sadd) sadd.onclick = () => {
+      const picked = new Set([...panel.querySelectorAll('input[data-s]:checked')].map((b) => b.dataset.s));
+      const added = sames.filter((c) => picked.has(c.handle)).map((c) => ({ handle: c.handle, note: `立場相近：留言含「${c.word}」`, blockOnly: true }));
+      state.queue.push(...added); save(state); render(); msg(`加入佇列 ${added.length} 個，這些只會封鎖`);
+    };
     const cclear = panel.querySelector('#trb-cclear');
     if (cclear) cclear.onclick = () => {
       if (confirm('清空已確認網軍名單和候選同夥？（佇列和已處理紀錄不動）')) { state.seeds = {}; state.scan = null; save(state); render(); }
@@ -544,6 +601,8 @@
     if (busy || !h) return;
     const wait = state.lastAction + COOLDOWN_MS - Date.now();
     if (wait > 0) { msg(`冷卻中，${Math.ceil(wait / 1000)} 秒後再按`); return; }
+    // 從「立場相近」加進來的帳號只封鎖，不送檢舉
+    if ((state.queue.find((q) => q.handle === h) || {}).blockOnly) withReport = false;
     busy = true;
     try {
       if (withReport) { msg('檢舉中…'); await doReport(state.reason); }
@@ -611,7 +670,7 @@
   let lastPath = location.pathname;
   let skipping = false;
   setInterval(() => {
-    if (location.pathname !== lastPath) { lastPath = location.pathname; skipping = false; state = load(); state.seeds = state.seeds || {}; render(); }
+    if (location.pathname !== lastPath) { lastPath = location.pathname; skipping = false; state = load(); state.seeds = state.seeds || {}; state.words = state.words || []; render(); }
     scanStep();
     // 帳號已刪除或被停權時，Threads 會顯示「這個頁面真的走丟了」：記成已處理，1.5 秒後自動跳下一個
     const h = currentHandle();
