@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Threads 檢舉＋封鎖小幫手
 // @namespace    threads-report-block
-// @version      0.5.0
+// @version      0.6.0
 // @description  在 Threads 個人主頁一鍵走完「檢舉＋封鎖」選單；內建名單佇列，J 跳下一個。每次只處理目前這一個帳號。
 // @downloadURL  https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
 // @updateURL    https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
@@ -31,6 +31,8 @@
   let state = load();
   // 0.3.2 起預設理由改成 REASONS[0]；舊版存過的理由重設一次
   if (!state.reasonV2) { state.reason = REASONS[0]; state.reasonV2 = true; save(state); }
+  // 0.6.0 找同夥：seeds＝你確認過是網軍的帳號 { 帳號: { net: [粉絲＋追蹤名單], co: { 帳號: 一起留言的貼文數 } } }；scan＝進行中的掃描
+  state.seeds = state.seeds || {};
 
   // 一行一個帳號：「https://www.threads.com/@xxx 理由」或「@xxx 理由」
   function parseList(text) {
@@ -108,7 +110,7 @@
 
   // 主頁：點「N 位粉絲」打開粉絲視窗，一路往下捲把帳號全部收進來。
   // 連 3 輪捲不出新帳號就停；中途把視窗關掉＝停下，已抓到的照收。
-  async function grabFollowers() {
+  async function openFollowersDialog() {
     const target = currentHandle();
     const row = followersRow();
     if (!row) throw new Error('找不到「N 位粉絲」，請先捲回主頁最上面');
@@ -116,22 +118,146 @@
     const dlg = await waitFor(() => [...document.querySelectorAll('[role="dialog"]')].filter(visible).pop(), 5000);
     if (!dlg) throw new Error('點了「位粉絲」但沒跳出粉絲視窗');
     await sleep(1500);
+    return { dlg, target };
+  }
+
+  // 把視窗裡目前看得到的帳號一路捲到底收齊
+  async function scrollCollect(dlg, target, label) {
     const handles = new Set();
     let idle = 0;
     while (idle < 3 && document.contains(dlg)) {
       const before = handles.size;
       for (const a of dlg.querySelectorAll('a[href]')) {
         const h = (a.getAttribute('href').match(/^(?:https:\/\/www\.threads\.(?:com|net))?\/@([A-Za-z0-9._]+)\/?$/) || [])[1];
-        if (h && h !== target) handles.add(h);
+        if (h && h !== target && visible(a)) handles.add(h);
       }
       idle = handles.size === before ? idle + 1 : 0;
-      msg(`抓粉絲中…已 ${handles.size} 個（關掉粉絲視窗＝停）`);
+      msg(`抓${label}中…已 ${handles.size} 個（關掉視窗＝停）`);
       // 捲最底下那層可捲動的容器
-      const box = [...dlg.querySelectorAll('div')].filter((d) => d.scrollHeight > d.clientHeight + 20 && /auto|scroll/.test(getComputedStyle(d).overflowY)).pop();
+      const box = [...dlg.querySelectorAll('div')].filter((d) => visible(d) && d.scrollHeight > d.clientHeight + 20 && /auto|scroll/.test(getComputedStyle(d).overflowY)).pop();
       if (box) box.scrollTop = box.scrollHeight;
       await sleep(1500);
     }
-    return [...handles].map((handle) => ({ handle, note: `@${target} 的粉絲（未逐一查證）` }));
+    return [...handles];
+  }
+
+  async function grabFollowers() {
+    const { dlg, target } = await openFollowersDialog();
+    return (await scrollCollect(dlg, target, '粉絲')).map((handle) => ({ handle, note: `@${target} 的粉絲（未逐一查證）` }));
+  }
+
+  // 粉絲＋追蹤中兩份名單合併（找同夥用）。找不到「追蹤中」分頁就只回粉絲
+  async function grabNet() {
+    const { dlg, target } = await openFollowersDialog();
+    const net = new Set(await scrollCollect(dlg, target, '粉絲'));
+    const tab = [...dlg.querySelectorAll('[role="tab"],[role="button"],div,span')]
+      .filter((e) => visible(e) && /^追蹤中/.test(e.innerText.trim()) && e.innerText.trim().length < 20).pop();
+    if (tab && document.contains(dlg)) {
+      tab.click();
+      await sleep(1500);
+      for (const h of await scrollCollect(dlg, target, '追蹤中')) net.add(h);
+    }
+    return [...net];
+  }
+
+  // ---------- 找同夥 ----------
+  // 兩種訊號：①同時出現在 ≥NET_MIN 個已確認帳號的粉絲／追蹤名單 ②跟已確認帳號一起在 ≥CO_MIN 篇貼文底下留言
+  const SCAN_POSTS = 15;
+  const NET_MIN = 2;
+  const CO_MIN = 3;
+
+  // 頁面上所有貼文／留言的永久連結（每則留言的時間戳都連到 /@留言者/post/代碼），不含面板、側欄、內文 @提及
+  const postLinks = () => [...document.querySelectorAll('a[href]')]
+    .filter((a) => !panel.contains(a))
+    .map((a) => a.getAttribute('href').match(/^(?:https:\/\/www\.threads\.(?:com|net))?\/@([A-Za-z0-9._]+)\/post\/([A-Za-z0-9_-]+)/))
+    .filter(Boolean)
+    .map((m) => ({ handle: m[1], path: `/@${m[1]}/post/${m[2]}` }));
+
+  async function scrollPage(times) {
+    for (let i = 0; i < times; i++) {
+      window.scrollTo(0, document.documentElement.scrollHeight);
+      await sleep(1500);
+    }
+  }
+
+  async function startScan() {
+    const seed = currentHandle();
+    if (busy || !seed) return;
+    if (!confirm(`把 @${seed} 記成「已確認網軍」，並掃描他的粉絲／追蹤名單和最近留言過的 ${SCAN_POSTS} 篇貼文？\n會自動換頁一到兩分鐘，按 Esc 中止。要在封鎖他之前掃，封鎖後就看不到了。`)) return;
+    busy = true;
+    try {
+      state.seeds[seed] = { net: await grabNet(), co: {} };
+      state.scan = { seed, posts: null, i: 0, co: {}, at: Date.now() };
+      save(state);
+      location.href = `/@${seed}/replies`;
+    } catch (e) {
+      msg(e.message);
+    } finally {
+      busy = false;
+    }
+  }
+
+  // 掃描跨頁進行：每到一頁做一步，存檔後換下一頁
+  let scanning = false;
+  async function scanStep() {
+    const sc = state.scan;
+    if (!sc || scanning) return;
+    const want = sc.posts ? sc.posts[sc.i] : `/@${sc.seed}/replies`;
+    const here = location.pathname.replace(/\/$/, '') === want;
+    // 15 秒還沒到該到的頁：回覆頁到不了就放棄，貼文到不了就跳過那篇
+    if (!here && Date.now() - sc.at < 15000) return;
+    scanning = true;
+    try {
+      if (!sc.posts) {
+        if (!here) { state.scan = null; save(state); msg('打不開他的回覆頁，掃描中止（粉絲／追蹤名單已存）'); return; }
+        msg(`掃描 @${sc.seed}：讀他留言過的貼文…（Esc 中止）`);
+        await sleep(2500);
+        await scrollPage(3);
+        sc.posts = [...new Set(postLinks().filter((l) => l.handle !== sc.seed).map((l) => l.path))].slice(0, SCAN_POSTS);
+      } else {
+        if (here) {
+          msg(`掃描 @${sc.seed}：第 ${sc.i + 1}／${sc.posts.length} 篇（Esc 中止）`);
+          await sleep(2500);
+          await scrollPage(2);
+          const author = want.match(/^\/@([^/]+)/)[1];
+          for (const h of new Set(postLinks().map((l) => l.handle))) {
+            if (h !== sc.seed && h !== author) sc.co[h] = (sc.co[h] || 0) + 1;
+          }
+        }
+        sc.i++;
+      }
+      if (!state.scan) return; // 中途按了 Esc
+      sc.at = Date.now();
+      if (sc.i < sc.posts.length) {
+        state.scan = sc; save(state);
+        location.href = sc.posts[sc.i];
+      } else {
+        state.seeds[sc.seed] = { ...(state.seeds[sc.seed] || { net: [] }), co: sc.co };
+        state.scan = null; save(state);
+        location.href = `/@${sc.seed}`;
+      }
+    } finally {
+      scanning = false;
+    }
+  }
+
+  // 候選＝達到任一門檻、且還沒在佇列／已處理／已確認名單裡的帳號；兩種訊號都中的排最前
+  function candidates() {
+    const c = {};
+    const at = (h) => (c[h] = c[h] || { net: 0, co: 0 });
+    for (const s of Object.values(state.seeds)) {
+      for (const h of s.net) at(h).net++;
+      for (const [h, n] of Object.entries(s.co)) at(h).co += n;
+    }
+    return Object.entries(c)
+      .filter(([h, v]) => (v.net >= NET_MIN || v.co >= CO_MIN) && !state.seeds[h] && !state.done[h] && !state.queue.some((q) => q.handle === h))
+      .map(([handle, v]) => {
+        const why = [];
+        if (v.net >= NET_MIN) why.push(`在 ${v.net} 個已確認帳號的粉絲／追蹤名單`);
+        if (v.co >= CO_MIN) why.push(`一起留言 ${v.co} 篇`);
+        return { handle, ...v, why: why.join('、') };
+      })
+      .sort((a, b) => (b.net >= NET_MIN && b.co >= CO_MIN) - (a.net >= NET_MIN && a.co >= CO_MIN) || b.net - a.net || b.co - a.co);
   }
 
   // 頁面上有很多顆 ⋯：頂端列一顆、頭像旁一顆、每篇貼文各一顆。
@@ -215,6 +341,8 @@
     const total = state.queue.length;
     const item = state.queue.find((q) => q.handle === h);
     const doneCount = Object.keys(state.done).length;
+    const seedCount = Object.keys(state.seeds).length;
+    const cands = seedCount ? candidates() : [];
     panel.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center"><b>檢舉＋封鎖</b>
         <span style="cursor:pointer;opacity:.6" id="trb-min">－</span></div>
@@ -225,6 +353,7 @@
           ${/\/post\//.test(location.pathname) ? '<button id="trb-grab" style="width:100%;margin-bottom:6px">抓這篇貼文裡列的帳號</button>' : ''}`}
         <select id="trb-reason" style="width:100%;margin-bottom:6px">${REASONS.map((r) => `<option ${r === state.reason ? 'selected' : ''}>${r}</option>`).join('')}</select>
         ${h ? '<button id="trb-fans" style="width:100%;margin-bottom:6px">抓他的粉絲進佇列</button>' : ''}
+        ${h ? `<button id="trb-seed" style="width:100%;margin-bottom:6px" title="先確認這個帳號真的是網軍再按；要在封鎖他之前掃">${state.seeds[h] ? '重新掃描同夥' : '確認是網軍，掃描同夥'}</button>` : ''}
         <div style="display:flex;gap:6px">
           <button id="trb-rb" ${h ? '' : 'disabled'} style="flex:1">檢舉＋封鎖</button>
           <button id="trb-b" ${h ? '' : 'disabled'}>只封鎖</button>
@@ -235,6 +364,11 @@
         <label style="display:block" title="勾了就一個接一個自動檢舉＋封鎖，中間自己等 ${COOLDOWN_MS / 1000} 秒冷卻；按 Esc 或取消勾選就停"><input type="checkbox" id="trb-auto" ${state.auto ? 'checked' : ''}> 自動連續檢舉＋封鎖（自己等冷卻，Esc 停）</label>
         <label style="display:block" title="勾了之後，自動模式不送檢舉，只封鎖"><input type="checkbox" id="trb-autob" ${state.autoBlockOnly ? 'checked' : ''}> 自動模式只封鎖（不檢舉）</label>
         <div id="trb-msg" style="margin-top:6px;color:#9cf;min-height:1em"></div>
+        ${seedCount ? `<details style="margin-top:6px"><summary>候選同夥 ${cands.length} 個（已確認 ${seedCount} 個）</summary>
+          <div style="max-height:180px;overflow:auto">${cands.map((c) => `<label style="display:block"><input type="checkbox" data-h="${c.handle}"> <a href="/@${c.handle}" target="_blank" style="color:#9cf">@${c.handle}</a> <span style="opacity:.7">${c.why}</span></label>`).join('') || '<span style="opacity:.7">還沒有達到門檻的帳號。名單交叉比對要至少確認 2 個帳號才有結果。</span>'}</div>
+          <button id="trb-cadd">勾選的加入佇列</button> <button id="trb-cclear">清空已確認名單</button>
+          <div style="opacity:.7">候選只是推測，點帳號開新分頁看過再勾。</div>
+        </details>` : ''}
         <details style="margin-top:6px"><summary>貼名單</summary>
           <textarea id="trb-list" rows="5" style="width:100%" placeholder="一行一個：&#10;https://www.threads.com/@xxx 理由"></textarea>
           <button id="trb-load">載入（自動去重）</button> <button id="trb-clear">清空進度</button>
@@ -268,6 +402,18 @@
       } finally {
         busy = false;
       }
+    };
+    const seedBtn = panel.querySelector('#trb-seed');
+    if (seedBtn) seedBtn.onclick = startScan;
+    const cadd = panel.querySelector('#trb-cadd');
+    if (cadd) cadd.onclick = () => {
+      const picked = new Set([...panel.querySelectorAll('input[data-h]:checked')].map((b) => b.dataset.h));
+      const added = cands.filter((c) => picked.has(c.handle)).map((c) => ({ handle: c.handle, note: `疑似同夥：${c.why}` }));
+      state.queue.push(...added); save(state); render(); msg(`候選加入佇列 ${added.length} 個`);
+    };
+    const cclear = panel.querySelector('#trb-cclear');
+    if (cclear) cclear.onclick = () => {
+      if (confirm('清空已確認網軍名單和候選同夥？（佇列和已處理紀錄不動）')) { state.seeds = {}; state.scan = null; save(state); render(); }
     };
     panel.querySelector('#trb-load').onclick = () => {
       // 文字框被 Threads 擋掉貼上時，改用瀏覽器原生的輸入框
@@ -339,6 +485,7 @@
   }
 
   document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && state.scan) { state.scan = null; save(state); msg('掃描同夥已中止'); return; }
     if (e.key === 'Escape' && state.auto) { setAuto(false); return; }
     const k = e.key.toLowerCase();
     if (k !== 'j' && k !== 'k') return;
@@ -351,7 +498,8 @@
   let lastPath = location.pathname;
   let skipping = false;
   setInterval(() => {
-    if (location.pathname !== lastPath) { lastPath = location.pathname; skipping = false; state = load(); render(); }
+    if (location.pathname !== lastPath) { lastPath = location.pathname; skipping = false; state = load(); state.seeds = state.seeds || {}; render(); }
+    scanStep();
     // 帳號已刪除或被停權時，Threads 會顯示「這個頁面真的走丟了」：記成已處理，1.5 秒後自動跳下一個
     const h = currentHandle();
     if (!h || skipping || busy || state.done[h] || !document.body.innerText.includes('頁面真的走丟了')) return;
