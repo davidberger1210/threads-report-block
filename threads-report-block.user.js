@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Threads 檢舉＋封鎖小幫手
 // @namespace    threads-report-block
-// @version      0.12.0
+// @version      0.12.1
 // @description  在 Threads 個人主頁一鍵走完「檢舉＋封鎖」選單；內建名單佇列，J 跳下一個。每次只處理目前這一個帳號。
 // @downloadURL  https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
 // @updateURL    https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
@@ -110,6 +110,14 @@
     (e) => visible(e) && /位粉絲/.test(e.textContent) && ![...e.children].some((c) => /位粉絲/.test(c.textContent)) && !panel.contains(e)
   );
 
+  // 捲到底，等載出新內容（高度變了）就回來，最多等 1.2 秒。el 不給＝捲整頁
+  async function scrollMore(el) {
+    const box = el || document.documentElement;
+    const h = box.scrollHeight;
+    if (el) el.scrollTop = h; else window.scrollTo(0, h);
+    if (await waitFor(() => box.scrollHeight !== h, 1200)) await sleep(250);
+  }
+
   // 主頁：點「N 位粉絲」打開粉絲視窗，一路往下捲把帳號全部收進來。
   // 不靠「視窗長什麼樣」認名單，改認「點了之後頁面上新冒出來的帳號連結」：
   // 找得到包住它的視窗（root）就只收視窗裡的；找不到就收全頁新出現的。
@@ -146,8 +154,7 @@
       // 捲「最後一個帳號連結」外面那層可捲動的容器
       let box = last && last.parentElement;
       while (box && !(box.scrollHeight > box.clientHeight + 20 && /auto|scroll/.test(getComputedStyle(box).overflowY))) box = box.parentElement;
-      if (box) box.scrollTop = box.scrollHeight; else if (last) last.scrollIntoView();
-      await sleep(1500);
+      if (box) await scrollMore(box); else { if (last) last.scrollIntoView(); await sleep(1200); }
       if (ctx.root && !document.contains(ctx.root)) break;
     }
     return [...handles];
@@ -203,10 +210,7 @@
   }
 
   async function scrollPage(times) {
-    for (let i = 0; i < times; i++) {
-      window.scrollTo(0, document.documentElement.scrollHeight);
-      await sleep(1500);
-    }
+    for (let i = 0; i < times; i++) await scrollMore();
   }
 
   // 邊捲邊收貼文／留言（捲走的留言可能被頁面移除，所以每捲一次就收一次）
@@ -217,8 +221,7 @@
       const n = all.size;
       for (const b of postBlocks()) if (!all.has(b.key)) all.set(b.key, b);
       idle = all.size === n ? idle + 1 : 0;
-      window.scrollTo(0, document.documentElement.scrollHeight);
-      await sleep(1500);
+      await scrollMore();
     }
     for (const b of postBlocks()) if (!all.has(b.key)) all.set(b.key, b);
     return [...all.values()];
@@ -258,13 +261,15 @@
       if (!sc.posts) {
         if (!here) { state.scan = null; save(state); msg('打不開他的回覆頁，掃描中止（粉絲／追蹤名單已存）'); return; }
         msg(`掃描 @${sc.seed}：讀他留言過的貼文…（Esc 中止）`);
-        await sleep(2500);
+        await waitFor(() => postLinks().length, 4000);
+        await sleep(500);
         await scrollPage(3);
         sc.posts = [...new Set(postLinks().filter((l) => l.handle !== sc.seed).map((l) => l.path))].slice(0, SCAN_POSTS);
       } else {
         if (here) {
           msg(`掃描 @${sc.seed}：第 ${sc.i + 1}／${sc.posts.length} 篇（Esc 中止）`);
-          await sleep(2500);
+          await waitFor(() => postLinks().length, 4000);
+          await sleep(500);
           const blocks = await collectComments(SCAN_SCROLLS);
           const author = want.match(/^\/@([^/]+)/)[1];
           if (author !== sc.seed) sc.au[author] = (sc.au[author] || 0) + 1;
