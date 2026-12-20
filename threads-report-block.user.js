@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Threads 檢舉＋封鎖小幫手
 // @namespace    threads-report-block
-// @version      0.7.0
+// @version      0.8.0
 // @description  在 Threads 個人主頁一鍵走完「檢舉＋封鎖」選單；內建名單佇列，J 跳下一個。每次只處理目前這一個帳號。
 // @downloadURL  https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
 // @updateURL    https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
@@ -289,6 +289,7 @@
 
   const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   let lastCheck = null; // { handle, html }
+  let closing = false;
 
   async function checkAccount() {
     const handle = currentHandle();
@@ -308,6 +309,12 @@
         const dlg = await waitFor(() => [...document.querySelectorAll('[role="dialog"]')].filter(visible).pop(), 4000);
         await sleep(1000);
         about = dlg ? dlg.innerText.replace(/\s*\n\s*/g, '｜').slice(0, 200) : '';
+        if (dlg) {
+          closing = true;
+          dlg.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+          closing = false;
+          await sleep(500);
+        }
       } catch (e) {
         about = `（讀不到：${e.message}）`;
       }
@@ -404,6 +411,7 @@
     const item = state.queue.find((q) => q.handle === h);
     const doneCount = Object.keys(state.done).length;
     const seedCount = Object.keys(state.seeds).length;
+    const checked = !!(h && lastCheck && lastCheck.handle === h);
     const cands = seedCount ? candidates() : [];
     panel.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center"><b>檢舉＋封鎖</b>
@@ -414,10 +422,12 @@
           理由：${item ? (item.note || '<span style="color:#f90">未查證</span>') : '<span style="opacity:.6">不在佇列</span>'}</div>` : `<div style="margin:6px 0;opacity:.7">打開某個帳號的主頁才能操作</div>
           ${/\/post\//.test(location.pathname) ? '<button id="trb-grab" style="width:100%;margin-bottom:6px">抓這篇貼文裡列的帳號</button>' : ''}`}
         <select id="trb-reason" style="width:100%;margin-bottom:6px">${REASONS.map((r) => `<option ${r === state.reason ? 'selected' : ''}>${r}</option>`).join('')}</select>
-        ${h ? '<button id="trb-fans" style="width:100%;margin-bottom:6px">抓他的粉絲進佇列</button>' : ''}
-        ${h ? '<button id="trb-check" style="width:100%;margin-bottom:6px">檢查這個帳號（真人／網軍訊號）</button>' : ''}
-        ${lastCheck && lastCheck.handle === h ? lastCheck.html : ''}
-        ${h ? `<button id="trb-seed" style="width:100%;margin-bottom:6px" title="先確認這個帳號真的是網軍再按；要在封鎖他之前掃">${state.seeds[h] ? '重新掃描同夥' : '確認是網軍，掃描同夥'}</button>` : ''}
+        ${h ? `<button id="trb-check" style="width:100%;margin-bottom:6px">${checked ? '重新檢查' : '檢查這個帳號'}</button>` : ''}
+        ${checked ? `${lastCheck.html}
+          <div style="display:flex;gap:6px;margin-bottom:6px">
+            <button id="trb-seed" style="flex:1" title="你看過確定是網軍再按；要在封鎖他之前掃">${state.seeds[h] ? '重新掃描同夥' : '確認是網軍，掃描同夥'}</button>
+            <button id="trb-fans" style="flex:1" title="粉絲不等於網軍，全部加入佇列前先想清楚">粉絲全進佇列</button>
+          </div>` : ''}
         <div style="display:flex;gap:6px">
           <button id="trb-rb" ${h ? '' : 'disabled'} style="flex:1">檢舉＋封鎖</button>
           <button id="trb-b" ${h ? '' : 'disabled'}>只封鎖</button>
@@ -552,6 +562,7 @@
   }
 
   document.addEventListener('keydown', (e) => {
+    if (closing) return;
     if (e.key === 'Escape' && state.scan) { state.scan = null; save(state); msg('掃描同夥已中止'); return; }
     if (e.key === 'Escape' && state.auto) { setAuto(false); return; }
     const k = e.key.toLowerCase();
