@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Threads 檢舉＋封鎖小幫手
 // @namespace    threads-report-block
-// @version      0.12.1
+// @version      0.12.2
 // @description  在 Threads 個人主頁一鍵走完「檢舉＋封鎖」選單；內建名單佇列，J 跳下一個。每次只處理目前這一個帳號。
 // @downloadURL  https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
 // @updateURL    https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
@@ -306,7 +306,10 @@
     if (!state.words.length) return [];
     for (const s of Object.values(state.seeds)) {
       for (const [h, texts] of Object.entries(s.tx || {})) {
-        for (const t of texts) {
+        for (const raw of texts) {
+          // 存下來的文字前面帶帳號名和日期、後面帶按讚／回覆數，去掉再比對，免得關鍵詞中到帳號名
+          let t = raw.startsWith(h) ? raw.slice(h.length) : raw;
+          t = t.replace(/^\s*(\d{4}-\d{1,2}-\d{1,2}|\d+\s*(秒|分鐘|小時|天|週))\s*/, '').replace(/(\s+[\d,.]+萬?)+\s*$/, '').trim();
           const w = state.words.find((x) => t.includes(x));
           if (w && !out[h]) out[h] = { handle: h, word: w, sample: t.slice(0, 60) };
         }
