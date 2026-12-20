@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Threads 檢舉＋封鎖小幫手
 // @namespace    threads-report-block
-// @version      0.6.1
+// @version      0.7.0
 // @description  在 Threads 個人主頁一鍵走完「檢舉＋封鎖」選單；內建名單佇列，J 跳下一個。每次只處理目前這一個帳號。
 // @downloadURL  https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
 // @updateURL    https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
@@ -242,14 +242,19 @@
   }
 
   // 候選＝達到任一門檻、且還沒在佇列／已處理／已確認名單裡的帳號；兩種訊號都中的排最前
-  function candidates() {
+  // 每個帳號跟已確認帳號的關聯：net＝出現在幾個已確認帳號的名單、co＝一起留言幾篇
+  function tally() {
     const c = {};
     const at = (h) => (c[h] = c[h] || { net: 0, co: 0 });
     for (const s of Object.values(state.seeds)) {
       for (const h of s.net) at(h).net++;
       for (const [h, n] of Object.entries(s.co)) at(h).co += n;
     }
-    return Object.entries(c)
+    return c;
+  }
+
+  function candidates() {
+    return Object.entries(tally())
       .filter(([h, v]) => (v.net >= NET_MIN || v.co >= CO_MIN) && !state.seeds[h] && !state.done[h] && !state.queue.some((q) => q.handle === h))
       .map(([handle, v]) => {
         const why = [];
@@ -263,6 +268,63 @@
   // 頁面上有很多顆 ⋯：頂端列一顆、頭像旁一顆、每篇貼文各一顆。
   // 頭像旁那顆 = 「N 位粉絲」同一行右邊那排圖示（IG、鈴鐺、⋯）裡最右邊那顆。
   // 不靠 aria-label 認，只靠位置，頂端列那顆跟粉絲數不同行會被排除。
+  // ---------- 檢查帳號 ----------
+  // 個別訊號（新帳號、粉絲少…）很多真人也會中，所以單靠它們最多只說「像新帳號」；
+  // 只有跟已確認帳號有行為關聯（一起留言／名單交叉）才會說「有協同訊號」。立場不是訊號。
+  function judge(sig, now = Date.now()) {
+    const weak = [];
+    const coord = [];
+    if (/\d{4,}$/.test(sig.handle)) weak.push('帳號名結尾是一串數字');
+    if (sig.followers !== null && sig.followers < 10) weak.push(`粉絲只有 ${sig.followers} 位`);
+    if (!sig.postDates.length) weak.push('主頁看不到任何貼文');
+    else if (sig.postDates.every((t) => now - t < 30 * 864e5)) weak.push('看得到的貼文全在最近 30 天內');
+    if (sig.joined !== null && now - sig.joined < 90 * 864e5) weak.push('加入 Threads 不到 90 天');
+    if (sig.ev.co >= CO_MIN) coord.push(`跟已確認帳號一起留言 ${sig.ev.co} 篇`);
+    if (sig.ev.net >= NET_MIN) coord.push(`出現在 ${sig.ev.net} 個已確認帳號的粉絲／追蹤名單`);
+    const verdict = coord.length ? '有協同訊號，請人工看過再決定'
+      : weak.length >= 2 ? '像新帳號或低活躍帳號，但沒有協同證據，不能判定是網軍'
+        : '沒有可疑訊號';
+    return { verdict, weak, coord };
+  }
+
+  const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  let lastCheck = null; // { handle, html }
+
+  async function checkAccount() {
+    const handle = currentHandle();
+    if (busy || !handle) return;
+    busy = true;
+    try {
+      const fm = ((followersRow() || {}).textContent || '').match(/([\d,.]+)\s*(萬)?\s*位粉絲/);
+      const followers = fm ? Math.round(parseFloat(fm[1].replace(/,/g, '')) * (fm[2] ? 1e4 : 1)) : null;
+      const postDates = [...document.querySelectorAll('time[datetime]')].filter((t) => !panel.contains(t)).map((t) => Date.parse(t.getAttribute('datetime'))).filter(Boolean);
+      // 「關於這個個人檔案」：讀得到就附上原文（加入時間、所在地），讀不到不影響其他訊號
+      let about = '';
+      try {
+        await openProfileMenu();
+        const item = [...document.querySelectorAll('[role="menuitem"]')].filter((e) => visible(e) && /^關於/.test(e.innerText.trim())).pop();
+        if (!item) throw new Error('選單裡沒有「關於…」');
+        item.click();
+        const dlg = await waitFor(() => [...document.querySelectorAll('[role="dialog"]')].filter(visible).pop(), 4000);
+        await sleep(1000);
+        about = dlg ? dlg.innerText.replace(/\s*\n\s*/g, '｜').slice(0, 200) : '';
+      } catch (e) {
+        about = `（讀不到：${e.message}）`;
+      }
+      const jm = about.match(/(\d{4})\s*年\s*(\d{1,2})\s*月/);
+      const joined = jm ? new Date(+jm[1], +jm[2] - 1, 1).getTime() : null;
+      const r = judge({ handle, followers, postDates, joined, ev: tally()[handle] || { net: 0, co: 0 } });
+      lastCheck = { handle, html: `<div style="margin:6px 0;padding:6px;border:1px solid #555;border-radius:6px"><b>${esc(r.verdict)}</b>
+        ${r.coord.map((t) => `<div style="color:#f77">● ${esc(t)}</div>`).join('')}
+        ${r.weak.map((t) => `<div style="color:#fc6">○ ${esc(t)}</div>`).join('')}
+        <div style="opacity:.7">關於：${esc(about) || '無'}</div>
+        <div style="opacity:.7">○ 很多真人也會中；● 才是協同證據。立場不列入。</div></div>` };
+      render();
+    } finally {
+      busy = false;
+    }
+  }
+
   async function openProfileMenu() {
     // 錨點＝「N 位粉絲」那一行（IG、鈴鐺、⋯ 跟它同一行）。
     // 不用「追蹤」按鈕當錨點：按鈕文字會變（追蹤／追蹤對方／追蹤中），左側欄也有個「追蹤中」會認錯。
@@ -353,6 +415,8 @@
           ${/\/post\//.test(location.pathname) ? '<button id="trb-grab" style="width:100%;margin-bottom:6px">抓這篇貼文裡列的帳號</button>' : ''}`}
         <select id="trb-reason" style="width:100%;margin-bottom:6px">${REASONS.map((r) => `<option ${r === state.reason ? 'selected' : ''}>${r}</option>`).join('')}</select>
         ${h ? '<button id="trb-fans" style="width:100%;margin-bottom:6px">抓他的粉絲進佇列</button>' : ''}
+        ${h ? '<button id="trb-check" style="width:100%;margin-bottom:6px">檢查這個帳號（真人／網軍訊號）</button>' : ''}
+        ${lastCheck && lastCheck.handle === h ? lastCheck.html : ''}
         ${h ? `<button id="trb-seed" style="width:100%;margin-bottom:6px" title="先確認這個帳號真的是網軍再按；要在封鎖他之前掃">${state.seeds[h] ? '重新掃描同夥' : '確認是網軍，掃描同夥'}</button>` : ''}
         <div style="display:flex;gap:6px">
           <button id="trb-rb" ${h ? '' : 'disabled'} style="flex:1">檢舉＋封鎖</button>
@@ -404,6 +468,8 @@
         busy = false;
       }
     };
+    const checkBtn = panel.querySelector('#trb-check');
+    if (checkBtn) checkBtn.onclick = checkAccount;
     const seedBtn = panel.querySelector('#trb-seed');
     if (seedBtn) seedBtn.onclick = startScan;
     const cadd = panel.querySelector('#trb-cadd');
