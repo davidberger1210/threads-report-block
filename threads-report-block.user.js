@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Threads 檢舉＋封鎖小幫手
 // @namespace    threads-report-block
-// @version      0.8.1
+// @version      0.9.0
 // @description  在 Threads 個人主頁一鍵走完「檢舉＋封鎖」選單；內建名單佇列，J 跳下一個。每次只處理目前這一個帳號。
 // @downloadURL  https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
 // @updateURL    https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
@@ -270,22 +270,31 @@
   // 頭像旁那顆 = 「N 位粉絲」同一行右邊那排圖示（IG、鈴鐺、⋯）裡最右邊那顆。
   // 不靠 aria-label 認，只靠位置，頂端列那顆跟粉絲數不同行會被排除。
   // ---------- 檢查帳號 ----------
-  // 個別訊號（新帳號、粉絲少…）很多真人也會中，所以單靠它們最多只說「像新帳號」；
-  // 只有跟已確認帳號有行為關聯（一起留言／名單交叉）才會說「有協同訊號」。立場不是訊號。
+  // 三級訊號：
+  // ○ 弱：新帳號、粉絲少…很多真人也會中，單靠它們最多只說「像新帳號」。
+  // ◆ 強：假帳號常見特徵——只回覆不發文、所在地不在台灣。
+  // ● 協同：跟已確認帳號有行為關聯（一起留言／名單交叉）。立場不是訊號。
   function judge(sig, now = Date.now()) {
     const weak = [];
+    const strong = [];
     const coord = [];
+    if (!sig.postDates.length && sig.replies > 0) strong.push(`只回覆不發文：主頁 0 篇貼文，回覆頁看得到 ${sig.replies} 則回覆、對象 ${sig.targets} 個帳號`);
+    if (sig.location && !/台灣|臺灣|Taiwan/i.test(sig.location)) {
+      if (/未分享|不分享|未提供|隱藏/.test(sig.location)) weak.push('所在地未分享');
+      else strong.push(`所在地顯示「${sig.location}」`);
+    }
     if (/\d{4,}$/.test(sig.handle)) weak.push('帳號名結尾是一串數字');
     if (sig.followers !== null && sig.followers < 10) weak.push(`粉絲只有 ${sig.followers} 位`);
-    if (!sig.postDates.length) weak.push('主頁看不到任何貼文');
-    else if (sig.postDates.every((t) => now - t < 30 * 864e5)) weak.push('看得到的貼文全在最近 30 天內');
+    if (!sig.postDates.length && !sig.replies) weak.push(sig.replies === 0 ? '沒有貼文也沒有回覆' : '主頁看不到任何貼文');
+    else if (sig.postDates.length && sig.postDates.every((t) => now - t < 30 * 864e5)) weak.push('看得到的貼文全在最近 30 天內');
     if (sig.joined !== null && now - sig.joined < 90 * 864e5) weak.push('加入 Threads 不到 90 天');
     if (sig.ev.co >= CO_MIN) coord.push(`跟已確認帳號一起留言 ${sig.ev.co} 篇`);
     if (sig.ev.net >= NET_MIN) coord.push(`出現在 ${sig.ev.net} 個已確認帳號的粉絲／追蹤名單`);
     const verdict = coord.length ? '有協同訊號，請人工看過再決定'
-      : weak.length >= 2 ? '像新帳號或低活躍帳號，但沒有協同證據，不能判定是網軍'
+      : strong.length ? '有假帳號常見特徵，還沒有協同證據'
+        : weak.length >= 2 ? '像新帳號或低活躍帳號，但沒有協同證據，不能判定是網軍'
         : '沒有可疑訊號';
-    return { verdict, weak, coord };
+    return { verdict, weak, strong, coord };
   }
 
   const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -302,31 +311,53 @@
       const postDates = [...document.querySelectorAll('time[datetime]')].filter((t) => !panel.contains(t)).map((t) => Date.parse(t.getAttribute('datetime'))).filter(Boolean);
       // 「關於這個個人檔案」：讀得到就附上原文（加入時間、所在地），讀不到不影響其他訊號
       let about = '';
+      let aboutLines = [];
       try {
         await openProfileMenu();
         const item = [...document.querySelectorAll('[role="menuitem"]')].filter((e) => visible(e) && /^關於/.test(e.innerText.trim())).pop();
         if (!item) throw new Error('選單裡沒有「關於…」');
+        const before = new Set(document.body.innerText.split('\n').map((l) => l.trim()));
         item.click();
-        const dlg = await waitFor(() => [...document.querySelectorAll('[role="dialog"]')].filter(visible).pop(), 4000);
-        await sleep(1000);
-        about = dlg ? dlg.innerText.replace(/\s*\n\s*/g, '｜').slice(0, 200) : '';
-        if (dlg) {
-          closing = true;
-          dlg.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
-          closing = false;
-          await sleep(500);
-        }
+        await sleep(2000);
+        aboutLines = document.body.innerText.split('\n').map((l) => l.trim()).filter((l) => l && !before.has(l)).slice(0, 12);
+        about = aboutLines.join('｜').slice(0, 200);
+        closing = true;
+        (document.activeElement || document.body).dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+        closing = false;
+        await sleep(500);
       } catch (e) {
         about = `（讀不到：${e.message}）`;
       }
       const jm = about.match(/(\d{4})\s*年\s*(\d{1,2})\s*月/);
       const joined = jm ? new Date(+jm[1], +jm[2] - 1, 1).getTime() : null;
-      const r = judge({ handle, followers, postDates, joined, ev: tally()[handle] || { net: 0, co: 0 } });
+      // 所在地＝「所在地」標籤同一行冒號後面，或它的下一行
+      const li = aboutLines.findIndex((l) => /所在地/.test(l));
+      const location = li >= 0 ? (aboutLines[li].replace(/.*所在地[:：]?\s*/, '') || aboutLines[li + 1] || '') : '';
+      // 切到「回覆」分頁數他的回覆（單頁應用內切換，不重新載入），數完切回來
+      let replies = null;
+      let targets = 0;
+      const hrefOf = (suffix) => [...document.querySelectorAll('a[href]')].find((a) => !panel.contains(a) && a.getAttribute('href').replace(/^https:\/\/www\.threads\.(com|net)/, '').replace(/\/$/, '') === `/@${handle}${suffix}`);
+      const tab = hrefOf('/replies');
+      if (tab) {
+        msg('讀他的回覆分頁…');
+        tab.click();
+        await sleep(2500);
+        await scrollPage(2);
+        const links = postLinks();
+        replies = new Set(links.filter((l) => l.handle === handle).map((l) => l.path)).size;
+        targets = new Set(links.filter((l) => l.handle !== handle).map((l) => l.handle)).size;
+        const back = hrefOf('');
+        if (back) back.click(); else history.back();
+        await sleep(1500);
+        window.scrollTo(0, 0);
+      }
+      const r = judge({ handle, followers, postDates, joined, location, replies, targets, ev: tally()[handle] || { net: 0, co: 0 } });
       lastCheck = { handle, html: `<div style="margin:6px 0;padding:6px;border:1px solid #555;border-radius:6px"><b>${esc(r.verdict)}</b>
         ${r.coord.map((t) => `<div style="color:#f77">● ${esc(t)}</div>`).join('')}
+        ${r.strong.map((t) => `<div style="color:#f96">◆ ${esc(t)}</div>`).join('')}
         ${r.weak.map((t) => `<div style="color:#fc6">○ ${esc(t)}</div>`).join('')}
-        <div style="opacity:.7">關於：${esc(about) || '無'}</div>
-        <div style="opacity:.7">○ 很多真人也會中；● 才是協同證據。立場不列入。</div></div>` };
+        <div style="opacity:.7">回覆分頁：${replies === null ? '讀不到' : `${replies} 則`}｜關於：${esc(about) || '讀不到'}</div>
+        <div style="opacity:.7">○ 真人也常中　◆ 假帳號常見特徵　● 協同證據。立場不列入。</div></div>` };
       render();
     } finally {
       busy = false;
