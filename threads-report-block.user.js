@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Threads 檢舉＋封鎖小幫手
 // @namespace    threads-report-block
-// @version      0.11.0
+// @version      0.12.0
 // @description  在 Threads 個人主頁一鍵走完「檢舉＋封鎖」選單；內建名單佇列，J 跳下一個。每次只處理目前這一個帳號。
 // @downloadURL  https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
 // @updateURL    https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
@@ -177,6 +177,7 @@
   // ---------- 找同夥 ----------
   // 兩種訊號：①同時出現在 ≥NET_MIN 個已確認帳號的粉絲／追蹤名單 ②跟已確認帳號一起在 ≥CO_MIN 篇貼文底下留言
   const SCAN_POSTS = 15;
+  const SCAN_SCROLLS = 10; // 每篇貼文最多往下捲幾次載留言
   const NET_MIN = 2;
   const CO_MIN = 3;
 
@@ -196,7 +197,7 @@
       if (!k || out.has(k)) continue;
       let el = a;
       while (el.parentElement && new Set([...el.parentElement.querySelectorAll('a[href]')].map(key).filter(Boolean)).size <= 1) el = el.parentElement;
-      out.set(k, { handle: k.split('/')[0], text: el.innerText.replace(/\s+/g, ' ').trim() });
+      out.set(k, { key: k, handle: k.split('/')[0], text: el.innerText.replace(/\s+/g, ' ').trim() });
     }
     return [...out.values()];
   }
@@ -208,17 +209,32 @@
     }
   }
 
+  // 邊捲邊收貼文／留言（捲走的留言可能被頁面移除，所以每捲一次就收一次）
+  async function collectComments(max) {
+    const all = new Map();
+    let idle = 0;
+    for (let i = 0; i < max && idle < 2 && state.scan; i++) {
+      const n = all.size;
+      for (const b of postBlocks()) if (!all.has(b.key)) all.set(b.key, b);
+      idle = all.size === n ? idle + 1 : 0;
+      window.scrollTo(0, document.documentElement.scrollHeight);
+      await sleep(1500);
+    }
+    for (const b of postBlocks()) if (!all.has(b.key)) all.set(b.key, b);
+    return [...all.values()];
+  }
+
   async function startScan() {
     const seed = currentHandle();
     if (busy || !seed) return;
-    if (!confirm(`把 @${seed} 記成「已確認網軍」，並掃描他的粉絲／追蹤名單和最近留言過的 ${SCAN_POSTS} 篇貼文？\n會自動換頁一到兩分鐘，按 Esc 中止。要在封鎖他之前掃，封鎖後就看不到了。`)) return;
+    if (!confirm(`把 @${seed} 記成「已確認網軍」，並掃描他的粉絲／追蹤名單和最近留言過的 ${SCAN_POSTS} 篇貼文？\n會自動換頁幾分鐘（每篇貼文會往下捲載更多留言），按 Esc 中止。要在封鎖他之前掃，封鎖後就看不到了。`)) return;
     busy = true;
     try {
       // 先等名單抓完再寫進 state：開粉絲視窗可能換網址，換網址時 state 會整個重新載入，
       // 寫成一行的話名單會寫進舊的那份 state 而不見
       const { net, dbg } = await grabNet();
       state.seeds[seed] = { net, co: {}, dbg };
-      state.scan = { seed, posts: null, i: 0, co: {}, tx: {}, at: Date.now() };
+      state.scan = { seed, posts: null, i: 0, co: {}, au: {}, tx: {}, at: Date.now() };
       save(state);
       location.href = `/@${seed}/replies`;
     } catch (e) {
@@ -249,12 +265,13 @@
         if (here) {
           msg(`掃描 @${sc.seed}：第 ${sc.i + 1}／${sc.posts.length} 篇（Esc 中止）`);
           await sleep(2500);
-          await scrollPage(2);
+          const blocks = await collectComments(SCAN_SCROLLS);
           const author = want.match(/^\/@([^/]+)/)[1];
-          for (const h of new Set(postLinks().map((l) => l.handle))) {
+          if (author !== sc.seed) sc.au[author] = (sc.au[author] || 0) + 1;
+          for (const h of new Set(blocks.map((b) => b.handle))) {
             if (h !== sc.seed && h !== author) sc.co[h] = (sc.co[h] || 0) + 1;
           }
-          for (const b of postBlocks()) {
+          for (const b of blocks) {
             if (b.handle === sc.seed || b.handle === author) continue;
             const kept = (sc.tx[b.handle] = sc.tx[b.handle] || []);
             if (kept.length < 3) kept.push(b.text.slice(0, 150));
@@ -268,7 +285,7 @@
         state.scan = sc; save(state);
         location.href = sc.posts[sc.i];
       } else {
-        state.seeds[sc.seed] = { ...(state.seeds[sc.seed] || { net: [] }), co: sc.co, posts: sc.posts.length, tx: sc.tx };
+        state.seeds[sc.seed] = { ...(state.seeds[sc.seed] || { net: [] }), co: sc.co, au: sc.au, posts: sc.posts.length, tx: sc.tx };
         state.scan = null; save(state);
         location.href = `/@${sc.seed}`;
       }
@@ -293,24 +310,28 @@
     return Object.values(out).filter((c) => !state.seeds[c.handle] && !state.done[c.handle] && !state.queue.some((q) => q.handle === c.handle));
   }
 
-  // 每個帳號跟已確認帳號的關聯：net＝出現在幾個已確認帳號的名單、co＝一起留言幾篇
+  // 每個帳號跟已確認帳號的關聯：net＝出現在幾個已確認帳號的名單、co＝一起留言幾篇、
+  // au＝已確認帳號去他幾篇貼文底下留言（他是貼文作者）
   function tally() {
     const c = {};
-    const at = (h) => (c[h] = c[h] || { net: 0, co: 0 });
+    const at = (h) => (c[h] = c[h] || { net: 0, co: 0, au: 0 });
     for (const s of Object.values(state.seeds)) {
       for (const h of s.net) at(h).net++;
       for (const [h, n] of Object.entries(s.co)) at(h).co += n;
+      for (const [h, n] of Object.entries(s.au || {})) at(h).au += n;
     }
     return c;
   }
 
   function candidates() {
     return Object.entries(tally())
-      .filter(([h, v]) => (v.net >= NET_MIN || v.co >= CO_MIN) && !state.seeds[h] && !state.done[h] && !state.queue.some((q) => q.handle === h))
+      .filter(([h, v]) => (v.net >= NET_MIN || v.co >= CO_MIN || v.au >= CO_MIN) && !state.seeds[h] && !state.done[h] && !state.queue.some((q) => q.handle === h))
       .map(([handle, v]) => {
         const why = [];
         if (v.net >= NET_MIN) why.push(`在 ${v.net} 個已確認帳號的粉絲／追蹤名單`);
         if (v.co >= CO_MIN) why.push(`一起留言 ${v.co} 篇`);
+        // 被留言的作者可能是同夥互相拉抬，也可能是被他們圍攻的對象，兩種都會中
+        if (v.au >= CO_MIN) why.push(`貼文作者：已確認帳號去他 ${v.au} 篇貼文留言（可能是同夥，也可能是被圍攻的對象）`);
         return { handle, ...v, why: why.join('、') };
       })
       .sort((a, b) => (b.net >= NET_MIN && b.co >= CO_MIN) - (a.net >= NET_MIN && a.co >= CO_MIN) || b.net - a.net || b.co - a.co);
@@ -528,7 +549,7 @@
         ${seedCount ? `<details style="margin-top:6px"><summary>疑似網軍同夥 ${cands.length} 個（已確認 ${seedCount} 個）</summary>
           <div style="opacity:.7">依行為抓的：跟已確認帳號反覆一起留言，或同在多份粉絲／追蹤名單。可檢舉＋封鎖。</div>
           <div style="max-height:180px;overflow:auto">${cands.map((c) => `<label style="display:block"><input type="checkbox" data-h="${c.handle}"> <a href="/@${c.handle}" target="_blank" style="color:#9cf">@${c.handle}</a> <span style="opacity:.7">${c.why}</span></label>`).join('') || '<span style="opacity:.7">還沒有達到門檻的帳號。名單交叉比對要至少確認 2 個帳號才有結果。</span>'}</div>
-          <div style="opacity:.7;margin-top:4px">${Object.entries(state.seeds).map(([s, v]) => `@${s}：名單 ${v.net.length} 人、掃了 ${v.posts === undefined ? '?' : v.posts} 篇貼文、一起留言過的帳號 ${Object.keys(v.co).length} 個${v.dbg ? `（${esc(v.dbg)}）` : ''}`).join('<br>')}</div>
+          <div style="opacity:.7;margin-top:4px">${Object.entries(state.seeds).map(([s, v]) => `@${s}：名單 ${v.net.length} 人、掃了 ${v.posts === undefined ? '?' : v.posts} 篇貼文、一起留言過的帳號 ${Object.keys(v.co).length} 個、貼文作者 ${Object.keys(v.au || {}).length} 個${v.dbg ? `（${esc(v.dbg)}）` : ''}`).join('<br>')}</div>
           <button id="trb-cadd">勾選的加入佇列</button> <button id="trb-cclear">清空已確認名單</button>
           <div style="opacity:.7">候選只是推測，點帳號開新分頁看過再勾。</div>
         </details>
