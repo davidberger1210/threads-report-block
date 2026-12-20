@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Threads 檢舉＋封鎖小幫手
 // @namespace    threads-report-block
-// @version      0.10.0
+// @version      0.10.1
 // @description  在 Threads 個人主頁一鍵走完「檢舉＋封鎖」選單；內建名單佇列，J 跳下一個。每次只處理目前這一個帳號。
 // @downloadURL  https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
 // @updateURL    https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
@@ -111,56 +111,67 @@
   );
 
   // 主頁：點「N 位粉絲」打開粉絲視窗，一路往下捲把帳號全部收進來。
-  // 連 3 輪捲不出新帳號就停；中途把視窗關掉＝停下，已抓到的照收。
+  // 不靠「視窗長什麼樣」認名單，改認「點了之後頁面上新冒出來的帳號連結」：
+  // 找得到包住它的視窗（root）就只收視窗裡的；找不到就收全頁新出現的。
+  const profileHandle = (a) => (a.getAttribute('href').match(/^(?:https:\/\/www\.threads\.(?:com|net))?\/@([A-Za-z0-9._]+)\/?$/) || [])[1];
+  const pageLinks = (scope) => [...scope.querySelectorAll('a[href]')].filter((a) => !panel.contains(a));
+
   async function openFollowersDialog() {
     const target = currentHandle();
     const row = followersRow();
     if (!row) throw new Error('找不到「N 位粉絲」，請先捲回主頁最上面');
-    const old = new Set(document.querySelectorAll('[role="dialog"]'));
+    const before = new Set(pageLinks(document).map(profileHandle).filter(Boolean));
+    const beforeHrefs = new Set(pageLinks(document).map((a) => a.getAttribute('href')));
     row.click();
-    const dlg = await waitFor(() => [...document.querySelectorAll('[role="dialog"]')].filter((d) => visible(d) && !old.has(d)).pop(), 5000);
-    if (!dlg) throw new Error('點了「位粉絲」但沒跳出粉絲視窗');
-    await sleep(1500);
-    return { dlg, target };
+    const first = await waitFor(() => pageLinks(document).find((a) => profileHandle(a) && !before.has(profileHandle(a))), 6000);
+    const root = first ? first.closest('[role="dialog"]') : null;
+    // 一個新帳號連結都沒出現時，記下點了之後多出來的連結長什麼樣，方便查原因
+    const sample = first ? '' : pageLinks(document).map((a) => a.getAttribute('href')).filter((h) => !beforeHrefs.has(h)).slice(0, 5).join(' ');
+    return { target, before, root, win: !!root, sample };
   }
 
-  // 把視窗裡目前看得到的帳號一路捲到底收齊
-  async function scrollCollect(dlg, target, label) {
+  // 連 3 輪捲不出新帳號就停；中途把視窗關掉＝停下，已抓到的照收
+  async function scrollCollect(ctx, label) {
     const handles = new Set();
     let idle = 0;
-    while (idle < 3 && document.contains(dlg)) {
-      const before = handles.size;
-      for (const a of dlg.querySelectorAll('a[href]')) {
-        const h = (a.getAttribute('href').match(/^(?:https:\/\/www\.threads\.(?:com|net))?\/@([A-Za-z0-9._]+)\/?$/) || [])[1];
-        if (h && h !== target) handles.add(h);
+    while (idle < 3) {
+      const n = handles.size;
+      let last = null;
+      for (const a of pageLinks(ctx.root || document)) {
+        const h = profileHandle(a);
+        if (h && h !== ctx.target && (ctx.root || !ctx.before.has(h))) { handles.add(h); last = a; }
       }
-      idle = handles.size === before ? idle + 1 : 0;
+      idle = handles.size === n ? idle + 1 : 0;
       msg(`抓${label}中…已 ${handles.size} 個（關掉視窗＝停）`);
-      // 捲最底下那層可捲動的容器
-      const box = [...dlg.querySelectorAll('div')].filter((d) => d.scrollHeight > d.clientHeight + 20 && /auto|scroll/.test(getComputedStyle(d).overflowY)).pop();
-      if (box) box.scrollTop = box.scrollHeight;
+      // 捲「最後一個帳號連結」外面那層可捲動的容器
+      let box = last && last.parentElement;
+      while (box && !(box.scrollHeight > box.clientHeight + 20 && /auto|scroll/.test(getComputedStyle(box).overflowY))) box = box.parentElement;
+      if (box) box.scrollTop = box.scrollHeight; else if (last) last.scrollIntoView();
       await sleep(1500);
+      if (ctx.root && !document.contains(ctx.root)) break;
     }
     return [...handles];
   }
 
   async function grabFollowers() {
-    const { dlg, target } = await openFollowersDialog();
-    return (await scrollCollect(dlg, target, '粉絲')).map((handle) => ({ handle, note: `@${target} 的粉絲（未逐一查證）` }));
+    const ctx = await openFollowersDialog();
+    return (await scrollCollect(ctx, '粉絲')).map((handle) => ({ handle, note: `@${ctx.target} 的粉絲（未逐一查證）` }));
   }
 
-  // 粉絲＋追蹤中兩份名單合併（找同夥用）。找不到「追蹤中」分頁就只回粉絲
+  // 粉絲＋追蹤中兩份名單合併（找同夥用）。找不到「追蹤中」分頁就只回粉絲。dbg＝診斷文字，顯示在統計行
   async function grabNet() {
-    const { dlg, target } = await openFollowersDialog();
-    const net = new Set(await scrollCollect(dlg, target, '粉絲'));
-    const tab = [...dlg.querySelectorAll('[role="tab"],[role="button"],div,span')]
+    const ctx = await openFollowersDialog();
+    const fans = await scrollCollect(ctx, '粉絲');
+    let following = null;
+    const tab = ctx.root && [...ctx.root.querySelectorAll('[role="tab"],[role="button"],div,span')]
       .filter((e) => visible(e) && /^追蹤中/.test(e.innerText.trim()) && e.innerText.trim().length < 20).pop();
-    if (tab && document.contains(dlg)) {
+    if (tab && document.contains(ctx.root)) {
       tab.click();
       await sleep(1500);
-      for (const h of await scrollCollect(dlg, target, '追蹤中')) net.add(h);
+      following = await scrollCollect(ctx, '追蹤中');
     }
-    return [...net];
+    const dbg = `粉絲 ${fans.length}＋追蹤中 ${following ? following.length : '沒找到分頁'}；${ctx.win ? '有認到視窗' : '沒認到視窗'}${ctx.sample ? `；新連結：${ctx.sample}` : ''}`;
+    return { net: [...new Set([...fans, ...(following || [])])], dbg };
   }
 
   // ---------- 找同夥 ----------
@@ -205,8 +216,8 @@
     try {
       // 先等名單抓完再寫進 state：開粉絲視窗可能換網址，換網址時 state 會整個重新載入，
       // 寫成一行的話名單會寫進舊的那份 state 而不見
-      const net = await grabNet();
-      state.seeds[seed] = { net, co: {} };
+      const { net, dbg } = await grabNet();
+      state.seeds[seed] = { net, co: {}, dbg };
       state.scan = { seed, posts: null, i: 0, co: {}, tx: {}, at: Date.now() };
       save(state);
       location.href = `/@${seed}/replies`;
@@ -514,7 +525,7 @@
         ${seedCount ? `<details style="margin-top:6px"><summary>疑似網軍同夥 ${cands.length} 個（已確認 ${seedCount} 個）</summary>
           <div style="opacity:.7">依行為抓的：跟已確認帳號反覆一起留言，或同在多份粉絲／追蹤名單。可檢舉＋封鎖。</div>
           <div style="max-height:180px;overflow:auto">${cands.map((c) => `<label style="display:block"><input type="checkbox" data-h="${c.handle}"> <a href="/@${c.handle}" target="_blank" style="color:#9cf">@${c.handle}</a> <span style="opacity:.7">${c.why}</span></label>`).join('') || '<span style="opacity:.7">還沒有達到門檻的帳號。名單交叉比對要至少確認 2 個帳號才有結果。</span>'}</div>
-          <div style="opacity:.7;margin-top:4px">${Object.entries(state.seeds).map(([s, v]) => `@${s}：名單 ${v.net.length} 人、掃了 ${v.posts === undefined ? '?' : v.posts} 篇貼文、一起留言過的帳號 ${Object.keys(v.co).length} 個`).join('<br>')}</div>
+          <div style="opacity:.7;margin-top:4px">${Object.entries(state.seeds).map(([s, v]) => `@${s}：名單 ${v.net.length} 人、掃了 ${v.posts === undefined ? '?' : v.posts} 篇貼文、一起留言過的帳號 ${Object.keys(v.co).length} 個${v.dbg ? `（${esc(v.dbg)}）` : ''}`).join('<br>')}</div>
           <button id="trb-cadd">勾選的加入佇列</button> <button id="trb-cclear">清空已確認名單</button>
           <div style="opacity:.7">候選只是推測，點帳號開新分頁看過再勾。</div>
         </details>
