@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Threads 檢舉＋封鎖小幫手
 // @namespace    threads-report-block
-// @version      0.9.1
+// @version      0.9.2
 // @description  在 Threads 個人主頁一鍵走完「檢舉＋封鎖」選單；內建名單佇列，J 跳下一個。每次只處理目前這一個帳號。
 // @downloadURL  https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
 // @updateURL    https://github.com/davidberger1210/threads-report-block/raw/main/threads-report-block.user.js
@@ -187,7 +187,10 @@
     if (!confirm(`把 @${seed} 記成「已確認網軍」，並掃描他的粉絲／追蹤名單和最近留言過的 ${SCAN_POSTS} 篇貼文？\n會自動換頁一到兩分鐘，按 Esc 中止。要在封鎖他之前掃，封鎖後就看不到了。`)) return;
     busy = true;
     try {
-      state.seeds[seed] = { net: await grabNet(), co: {} };
+      // 先等名單抓完再寫進 state：開粉絲視窗可能換網址，換網址時 state 會整個重新載入，
+      // 寫成一行的話名單會寫進舊的那份 state 而不見
+      const net = await grabNet();
+      state.seeds[seed] = { net, co: {} };
       state.scan = { seed, posts: null, i: 0, co: {}, at: Date.now() };
       save(state);
       location.href = `/@${seed}/replies`;
